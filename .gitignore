@@ -1,0 +1,9 @@
+# Personal Claude Code settings (machine-local permissions)
+.claude/settings.local.json
+
+# Windows noise
+Thumbs.db
+Desktop.ini
+
+# Logs / scratch output
+*.log
