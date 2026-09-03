@@ -165,3 +165,7 @@ monitor — you still get processes, ports, direction and port-based threat sign
 
 The dashboard is backend-agnostic — it just consumes `GET /api/connections`.
 Keep `dashboard.html` in the same folder as `netwatch.ps1`.
+
+## License
+
+[MIT](LICENSE) © 2026 Adam Woodland
