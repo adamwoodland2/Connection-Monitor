@@ -34,19 +34,36 @@
 .PARAMETER HighRiskCC
     Two-letter country codes treated as an elevated-reputation risk (heuristic, minor weight).
 
+.PARAMETER GeoKey
+    ip-api.com Pro key. When set, lookups go to https://pro.ip-api.com over TLS instead of
+    the free endpoint, which is plain HTTP (the free tier does not offer HTTPS).
+
+.PARAMETER NoAuth
+    Answer any local request. By default the dashboard and API require Windows integrated
+    authentication and only serve the account that started NetWatch, so other users or
+    services logged on to the same machine cannot read your socket table (which, with
+    -UdpTrace, was gathered with administrator rights). Edge and Chrome authenticate to
+    localhost silently; Firefox shows a credential prompt once. Use -NoAuth if that prompt
+    is unwelcome and you are the only user on the machine.
+
 .NOTES
     Privacy: unless -NoGeo is set, remote public IP addresses your machine talks to are
     sent to ip-api.com to resolve country / network / proxy-hosting flags. Nothing else
-    is transmitted. Threat scores are HEURISTIC indicators, not a definitive verdict.
+    is transmitted. Without -GeoKey that request is UNENCRYPTED HTTP, so anyone on the
+    network path can read the list of IPs and could tamper with the answers.
+    Threat scores are HEURISTIC indicators, not a definitive verdict.
 #>
 [CmdletBinding()]
 param(
+    [ValidateRange(1, 65535)]
     [int]$Port = 8787,
     [switch]$NoGeo,
     [switch]$NoDns,
     [switch]$NoBrowser,
     [switch]$UdpTrace,
-    [string[]]$HighRiskCC = @('RU','KP','IR','CN','SY','BY')
+    [string[]]$HighRiskCC = @('RU','KP','IR','CN','SY','BY'),
+    [string]$GeoKey = '',
+    [switch]$NoAuth
 )
 
 $ErrorActionPreference = 'Stop'
@@ -73,6 +90,9 @@ $UdpEventIds            = @(42,43,58,59)    # UDPv4 send/recv, UDPv6 send/recv
 $UdpFlowTtlSeconds      = 120               # forget a peer this long after its last datagram
 $UdpReadIntervalSeconds = 2                 # cap channel reads independently of the poll rate
 $UdpMaxEventsPerRead    = 4000              # a busy QUIC stream can emit thousands/sec
+$UdpMaxFlows            = 20000             # cap on live flows: past this, new peers are dropped rather than memory
+$script:UdpLastRecord   = [int64]0          # EventRecordID of the last event folded in; see Update-UdpFlows
+$script:UdpCapWarned    = $false
 $script:UdpTraceActive  = $false
 $script:UdpChannelOwned = $false            # we enabled the channel, so we must disable it
 $script:UdpFlows        = @{}               # "pid|sport|dst|dport" -> flow record
@@ -83,12 +103,18 @@ $script:UdpSwapPorts    = $null             # calibrated on the first event; see
 $script:UdpNextFullCheck = [datetime]::MinValue  # analytic logs DROP all events once full; see Update-UdpFlows
 $script:UdpFullWarned   = $false
 $GeoFields = 'status,message,query,country,countryCode,city,regionName,isp,org,as,asname,proxy,hosting,mobile'
-$GeoUri    = "http://ip-api.com/batch?fields=$GeoFields"
+# The free endpoint is HTTP only; a Pro key unlocks the TLS endpoint.
+$GeoUri    = if ($GeoKey) { "https://pro.ip-api.com/batch?key=$([uri]::EscapeDataString($GeoKey))&fields=$GeoFields" }
+             else         { "http://ip-api.com/batch?fields=$GeoFields" }
+$GeoCacheMax = 5000                         # entries; caches are cleared wholesale past this
+$DnsCacheMax = 5000
 
 try { Add-Type -AssemblyName System.Net.Http -ErrorAction Stop } catch {}
 $script:HttpClient = New-Object System.Net.Http.HttpClient
 $script:HttpClient.Timeout = [TimeSpan]::FromSeconds(12)
-$KnownGoodRegex = 'microsoft|msn|google|cloudflare|amazon|aws|akamai|apple|facebook|meta|instagram|whatsapp|fastly|netflix|valve|steam|github|mozilla|cloudfront|azure|windows|office|xbox|dropbox|spotify|discord|adobe|nvidia|oracle'
+# Whole-word only: an unanchored 'meta' or 'apple' would also discount "Metaltech Hosting"
+# or "Pineapple Networks", and any hosting tenant can pick a name like that.
+$KnownGoodRegex = '\b(?:microsoft|msn|google|cloudflare|amazon|aws|akamai|apple|facebook|meta|instagram|whatsapp|fastly|netflix|valve|steam|github|mozilla|cloudfront|azure|xbox|dropbox|spotify|discord|adobe|nvidia|oracle)\b'
 
 # Ports commonly associated with malware C2 / backdoors / unusual services.
 $SuspiciousPorts = @(23,1080,1337,3128,3389,4444,4445,5555,6660,6661,6662,6663,6664,6665,6666,6667,6668,6669,6697,9001,9050,12345,31337,54321)
@@ -112,19 +138,43 @@ $NetstatStateMap = @{
 }
 
 # ---------------------------------------------------------------------------
+# Anything that is not 'public' never leaves the machine (no GeoIP / rDNS) and scores 0.
+# Parse rather than prefix-match: prefix tests missed CGNAT (100.64/10 - Tailscale, carrier
+# NAT), most of the multicast block, 0/8, 192.0.0/24, 198.18/15 and IPv4-mapped IPv6, so
+# those were sent to ip-api and scored as internet peers.
 function Get-IpScope {
     param([string]$ip)
     if ([string]::IsNullOrWhiteSpace($ip)) { return 'none' }
     if ($ip -in @('0.0.0.0','::','*'))     { return 'listen' }
-    if ($ip -like '127.*' -or $ip -eq '::1') { return 'local' }
-    if ($ip -like '10.*')                  { return 'local' }
-    if ($ip -like '192.168.*')             { return 'local' }
-    if ($ip -match '^172\.(1[6-9]|2\d|3[01])\.') { return 'local' }
-    if ($ip -like '169.254.*')             { return 'local' }   # link-local
-    if ($ip -like '224.*' -or $ip -like '239.*' -or $ip -eq '255.255.255.255') { return 'local' } # multicast/broadcast
-    if ($ip -like 'fe80:*')                { return 'local' }   # IPv6 link-local
-    if ($ip -match '^f[cd][0-9a-f][0-9a-f]:') { return 'local' } # IPv6 ULA fc00::/7
-    if ($ip -like 'ff*')                   { return 'local' }   # IPv6 multicast
+
+    $addr = $null
+    $text = ($ip -split '%')[0]                                  # drop the IPv6 zone index
+    if (-not [System.Net.IPAddress]::TryParse($text, [ref]$addr)) { return 'local' }  # unparseable: keep it on-box
+
+    if ($addr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+        if ($addr.IsIPv4MappedToIPv6) { $addr = $addr.MapToIPv4() }   # ::ffff:a.b.c.d -> a.b.c.d
+        else {
+            if ($addr.Equals([System.Net.IPAddress]::IPv6Any))      { return 'listen' }
+            if ($addr.Equals([System.Net.IPAddress]::IPv6Loopback)) { return 'local' }
+            if ($addr.IsIPv6LinkLocal -or $addr.IsIPv6SiteLocal -or $addr.IsIPv6Multicast) { return 'local' }
+            $b = $addr.GetAddressBytes()
+            if (($b[0] -band 0xFE) -eq 0xFC) { return 'local' }   # ULA fc00::/7
+            if ($b[0] -eq 0 -and $b[1] -eq 0)  { return 'local' }  # remaining ::/16 (compat, deprecated)
+            return 'public'
+        }
+    }
+
+    $b = $addr.GetAddressBytes()
+    if ($b[0] -eq 0)                              { return 'local' }   # 0.0.0.0/8 "this network" (0.0.0.0 itself handled above)
+    if ($b[0] -eq 10)                             { return 'local' }
+    if ($b[0] -eq 127)                            { return 'local' }
+    if ($b[0] -eq 100 -and ($b[1] -band 0xC0) -eq 64) { return 'local' }  # CGNAT 100.64/10
+    if ($b[0] -eq 169 -and $b[1] -eq 254)         { return 'local' }  # link-local
+    if ($b[0] -eq 172 -and ($b[1] -band 0xF0) -eq 16) { return 'local' }  # 172.16/12
+    if ($b[0] -eq 192 -and $b[1] -eq 168)         { return 'local' }
+    if ($b[0] -eq 192 -and $b[1] -eq 0 -and $b[2] -eq 0) { return 'local' }  # 192.0.0/24 IETF protocol
+    if ($b[0] -eq 198 -and ($b[1] -band 0xFE) -eq 18) { return 'local' }  # 198.18/15 benchmarking
+    if ($b[0] -ge 224)                            { return 'local' }  # multicast 224/4 + reserved 240/4 + broadcast
     return 'public'
 }
 
@@ -138,9 +188,18 @@ function Get-ThreatLevel {
 }
 
 function Get-Threat {
-    param($ip, [int]$port, $geo, [string]$scope)
+    param($ip, [int]$port, $geo, [string]$scope, [string]$direction = 'Outbound', [int]$localPort = 0)
+
+    # The port worth judging is the SERVICE port: the remote one for outbound connections, but
+    # our own local one for inbound and listening sockets (the remote side of those is just the
+    # client's ephemeral port - Linux clients hand out 54321 routinely).
+    $svcPort = if ($direction -eq 'Outbound') { $port } else { $localPort }
 
     if ($scope -eq 'listen') {
+        if ($SuspiciousPorts -contains $svcPort) {
+            return [pscustomobject]@{ score = 25; level = (Get-ThreatLevel 25)
+                reasons = @('Local listening socket (no remote peer)', "Listening on port $svcPort, commonly used by malware / backdoors") }
+        }
         return [pscustomobject]@{ score = 0; level = 'Listening'; reasons = @('Local listening socket (no remote peer)') }
     }
     if ($scope -eq 'local' -or $scope -eq 'none') {
@@ -171,9 +230,10 @@ function Get-Threat {
         $reasons.Add('Geolocation unavailable')
     }
 
-    if ($SuspiciousPorts -contains $port) {
+    if ($SuspiciousPorts -contains $svcPort) {
         $score += 25
-        $reasons.Add("Remote port $port is commonly abused by malware / backdoors")
+        $side = if ($direction -eq 'Outbound') { 'Remote' } else { 'Local' }
+        $reasons.Add("$side port $svcPort is commonly abused by malware / backdoors")
     }
 
     # Floor at 1: only private/listening sockets (handled above) may score 0 and be
@@ -277,6 +337,9 @@ function Update-UdpFlows {
     foreach ($e in $events) {
         $p = $e.Properties
         if ($p.Count -lt 6) { continue }
+        # The StartTime filter is inclusive of the last event's millisecond (see the watermark
+        # below), so the tail of the previous read comes back; the record id says which are new.
+        if ([int64]$e.RecordId -le $script:UdpLastRecord) { continue }
 
         # Calibrate port byte order once, against the message the OS renders itself, rather
         # than assuming: the raw field is network order but that has varied across builds.
@@ -311,7 +374,20 @@ function Update-UdpFlows {
         $key = "$procId|$lport|$peer|$pport"
         $f = $script:UdpFlows[$key]
         if (-not $f) {
+            if ($script:UdpFlows.Count -ge $UdpMaxFlows) {
+                # High-cardinality UDP (a port scan, a busy DNS resolver) must not grow the table
+                # without bound - every flow is a row in every API response.
+                if (-not $script:UdpCapWarned) {
+                    $script:UdpCapWarned = $true
+                    Write-Host "  [udp] over $UdpMaxFlows live flows; new peers are dropped until some expire" -ForegroundColor Yellow
+                }
+                continue
+            }
+            # Direction = who spoke first. Events arrive oldest-first, so the flow's first datagram
+            # is the opening one: a request we sent makes it Outbound, a request we received makes
+            # it Inbound - regardless of replies flowing the other way later.
             $f = @{ ProcId = $procId; SPort = $lport; Addr = $peer; Port = $pport
+                    Dir = $(if ($sent) { 'Outbound' } else { 'Inbound' })
                     Sent = 0; Recv = 0; Bytes = 0; Packets = 0; First = $e.TimeCreated }
             $script:UdpFlows[$key] = $f
         }
@@ -321,12 +397,15 @@ function Update-UdpFlows {
         $f.Last     = $e.TimeCreated
     }
 
+    if ($events.Count -gt 0) { $script:UdpLastRecord = [int64]$events[-1].RecordId }
     if ($events.Count -ge $UdpMaxEventsPerRead) {
         # We're reading oldest-first and hit the cap, so there's a backlog. Skip it and jump to
         # now: for a live monitor, staying current beats replaying history we'd never catch up on.
         $script:UdpWatermark = $now
     } elseif ($events.Count -gt 0) {
-        $script:UdpWatermark = $events[-1].TimeCreated.AddMilliseconds(1)
+        # Inclusive, not +1ms: an event logged in the same millisecond after this read finished
+        # would otherwise be lost. The record-id check at the top of the loop skips the repeats.
+        $script:UdpWatermark = $events[-1].TimeCreated
     }
 
     # Analytic channels cannot be circular: when the ~1MB log file fills, Windows silently
@@ -349,7 +428,8 @@ function Update-UdpFlows {
                     & wevtutil.exe sl $UdpChannel /e:false /q:true 2>$null
                     & wevtutil.exe sl $UdpChannel /e:true /q:true 2>$null
                     if ($LASTEXITCODE -ne 0) { throw "wevtutil sl returned $LASTEXITCODE" }
-                    $script:UdpWatermark = $now
+                    $script:UdpWatermark  = $now
+                    $script:UdpLastRecord = [int64]0     # the cleared log restarts its record ids
                 } catch {
                     Write-Host "  [udp] could not recycle full channel, tracing stopped: $($_.Exception.Message)" -ForegroundColor Yellow
                     $script:UdpTraceActive = $false
@@ -482,23 +562,35 @@ function Get-RawConnections {
         }
     }
 
-    $listenPorts = New-Object 'System.Collections.Generic.HashSet[int]'
-    foreach ($c in $tcp) { if ("$($c.State)" -eq 'Listen') { [void]$listenPorts.Add([int]$c.LocalPort) } }
+    # An accepted socket shares its listener's PID and port; its local address is the listener's
+    # own, or any concrete one when the listener is bound to a wildcard. Matching on port alone
+    # tagged every outbound connection whose ephemeral port collided with some listener.
+    $listeners = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($c in $tcp) {
+        if ("$($c.State)" -ne 'Listen') { continue }
+        $la = "$($c.LocalAddress)"
+        if ($la -in @('0.0.0.0', '::', '')) { $la = '*' }
+        [void]$listeners.Add("$([int]$c.OwningProcess)|$([int]$c.LocalPort)|$la")
+    }
 
     foreach ($c in $tcp) {
         $state  = "$($c.State)"
         $remote = "$($c.RemoteAddress)"
         $rport  = [int]$c.RemotePort
         $lport  = [int]$c.LocalPort
+        $laddr  = "$($c.LocalAddress)"
+        $procId = [int]$c.OwningProcess
         $scope  = Get-IpScope $remote
-        if ($state -eq 'Listen') { $scope = 'listen' }
+        # Bound = bound, but neither listening nor connected. Treat it as a listener so its own
+        # port is the one judged, instead of an 'Outbound' socket with no peer that scores 0.
+        $isListen = ($state -eq 'Listen' -or $state -eq 'Bound')
+        if ($isListen) { $scope = 'listen' }
 
         $direction =
-            if ($state -eq 'Listen')            { 'Listen' }
-            elseif ($listenPorts.Contains($lport)) { 'Inbound' }
-            else                                { 'Outbound' }
+            if ($isListen) { 'Listen' }
+            elseif ($listeners.Contains("$procId|$lport|$laddr") -or $listeners.Contains("$procId|$lport|*")) { 'Inbound' }
+            else { 'Outbound' }
 
-        $procId = [int]$c.OwningProcess
         $created = $null
         if ($c.CreationTime) { $created = $c.CreationTime.ToUniversalTime().ToString('o') }
 
@@ -548,7 +640,14 @@ function Get-RawConnections {
             if ($script:UdpFlowIndex.ContainsKey($ik)) {
                 $epV6 = "$($u.LocalAddress)" -like '*:*'
                 $fam  = $epFamilies[$ik]
+                # Flows are keyed by PID + port only, so a port re-bound within the TTL would
+                # inherit the previous socket's peers. A flow whose last datagram predates this
+                # socket belongs to the old one; the kernel reports 1601 for some sockets, so
+                # only trust a plausible creation time.
+                $bornAt = $null
+                if ($u.CreationTime -and $u.CreationTime.Year -ge 2000) { $bornAt = $u.CreationTime }
                 $flows = @($script:UdpFlowIndex[$ik] | Where-Object {
+                    if ($bornAt -and $_.Last -lt $bornAt) { return $false }
                     $fV6 = $_.Addr -like '*:*'
                     ($fV6 -eq $epV6) -or -not $(if ($fV6) { $fam.v6 } else { $fam.v4 })
                 })
@@ -569,7 +668,7 @@ function Get-RawConnections {
         foreach ($f in $flows) {
             $list.Add([pscustomobject]@{
                 proto = 'UDP'; state = 'Active'
-                direction = if ($f.Sent -gt 0) { 'Outbound' } else { 'Inbound' }
+                direction = $f.Dir
                 localAddr = "$($u.LocalAddress)"; localPort = $lport
                 remoteAddr = $f.Addr; remotePort = $f.Port
                 procId = $procId; process = $pname; created = $created
@@ -585,7 +684,7 @@ function Get-RawConnections {
             if ($usedFlows.Contains($f)) { continue }
             $list.Add([pscustomobject]@{
                 proto = 'UDP'; state = 'Closed'
-                direction = if ($f.Sent -gt 0) { 'Outbound' } else { 'Inbound' }
+                direction = $f.Dir
                 localAddr = ''; localPort = $f.SPort
                 remoteAddr = $f.Addr; remotePort = $f.Port
                 procId = $f.ProcId
@@ -611,6 +710,7 @@ function Update-Geo {
         try {
             if ($script:GeoTask.Status -eq 'RanToCompletion' -and $script:GeoTask.Result.IsSuccessStatusCode) {
                 $json = $script:GeoTask.Result.Content.ReadAsStringAsync().Result   # already buffered
+                if ($script:GeoCache.Count -ge $GeoCacheMax) { $script:GeoCache = @{} }  # bound memory on long runs
                 foreach ($r in ($json | ConvertFrom-Json)) {
                     if ($r.query) { $script:GeoCache[$r.query] = $r }
                 }
@@ -669,22 +769,28 @@ function Update-Dns {
                 if ($name -eq $ip) { $name = '' }      # resolver echoed the IP back = no real PTR
             }
             if ($task.IsFaulted) { $null = $task.Exception }   # observe, so it isn't unhandled
-            $script:DnsCache[$ip] = $name
+            # An abandoned lookup already shows '' - only a real name is worth overwriting it with.
+            if (-not $entry.Abandoned -or $name) { $script:DnsCache[$ip] = $name }
             $script:DnsPending.Remove($ip)
         }
-        elseif (((Get-Date) - $entry.Started).TotalSeconds -gt $DnsGiveUpSeconds) {
-            $script:DnsCache[$ip] = ''                 # give up; don't retry every poll
-            $script:DnsPending.Remove($ip)
+        elseif (-not $entry.Abandoned -and ((Get-Date) - $entry.Started).TotalSeconds -gt $DnsGiveUpSeconds) {
+            # GetHostEntryAsync cannot be cancelled on .NET Framework: the lookup keeps its
+            # ThreadPool thread until the resolver gives up. Report 'no PTR' now, but keep the
+            # entry so it still counts against $DnsMaxInFlight - dropping it let real
+            # concurrency climb past the cap whenever lookups were timing out.
+            $script:DnsCache[$ip] = ''
+            $entry.Abandoned = $true
         }
     }
 
     # 2. Fire off lookups for IPs we've never seen. Fire-and-forget: no waiting, no blocking.
+    if ($script:DnsCache.Count -ge $DnsCacheMax) { $script:DnsCache = @{} }   # bound memory on long runs
     foreach ($ip in ($ips | Select-Object -Unique)) {
         if (-not $ip) { continue }
         if ($script:DnsCache.ContainsKey($ip) -or $script:DnsPending.ContainsKey($ip)) { continue }
         if ($script:DnsPending.Count -ge $DnsMaxInFlight) { break }
         try {
-            $script:DnsPending[$ip] = @{ Task = [System.Net.Dns]::GetHostEntryAsync($ip); Started = (Get-Date) }
+            $script:DnsPending[$ip] = @{ Task = [System.Net.Dns]::GetHostEntryAsync($ip); Started = (Get-Date); Abandoned = $false }
         } catch {
             $script:DnsCache[$ip] = ''
         }
@@ -731,7 +837,7 @@ function Build-Snapshot {
                 $geoState = 'pending'
             }
         }
-        $threat = Get-Threat -ip $c.remoteAddr -port $c.remotePort -geo ($(if ($c.scope -eq 'public' -and $script:GeoCache.ContainsKey($c.remoteAddr)) { $script:GeoCache[$c.remoteAddr] } else { $null })) -scope $c.scope
+        $threat = Get-Threat -ip $c.remoteAddr -port $c.remotePort -geo ($(if ($c.scope -eq 'public' -and $script:GeoCache.ContainsKey($c.remoteAddr)) { $script:GeoCache[$c.remoteAddr] } else { $null })) -scope $c.scope -direction $c.direction -localPort $c.localPort
 
         $id = "{0}|{1}:{2}|{3}:{4}|{5}" -f $c.proto,$c.localAddr,$c.localPort,$c.remoteAddr,$c.remotePort,$c.procId
 
@@ -765,7 +871,7 @@ function Build-Snapshot {
         serverTime  = (Get-Date).ToUniversalTime().ToString('o')
         geoEnabled  = (-not $NoGeo)
         dnsEnabled  = (-not $NoDns)
-        dnsPending  = $script:DnsPending.Count
+        dnsPending  = @($script:DnsPending.Values | Where-Object { -not $_.Abandoned }).Count
         udpTrace    = $script:UdpTraceActive
         udpFlows    = $script:UdpFlows.Count
         count       = $out.Count
@@ -798,6 +904,14 @@ $listener = New-Object System.Net.HttpListener
 $prefix   = "http://localhost:$Port/"
 $listener.Prefixes.Add($prefix)
 
+# 'localhost' keeps other machines out, but not other Windows accounts or their services on
+# this one. Integrated auth makes the browser prove which account it runs as - Edge and Chrome
+# do so silently for localhost, Firefox prompts once - and the request handler then admits only
+# the account that started NetWatch. http.sys rejects unauthenticated requests before we ever
+# see them, so nobody else can trigger the (expensive) snapshot either.
+$script:OwnerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+if (-not $NoAuth) { $listener.AuthenticationSchemes = [System.Net.AuthenticationSchemes]::Negotiate }
+
 try {
     $listener.Start()
 } catch {
@@ -824,7 +938,8 @@ $dashUrl = "http://localhost:$Port/"
 Write-Host ""
 Write-Host "  NetWatch is live" -ForegroundColor Cyan
 Write-Host "  Dashboard : $dashUrl" -ForegroundColor Green
-Write-Host "  GeoIP     : $(if ($NoGeo) { 'disabled (-NoGeo)' } else { 'ip-api.com (public remote IPs only)' })"
+Write-Host "  Access    : $(if ($NoAuth) { 'any local user (-NoAuth)' } else { "Windows account $([Security.Principal.WindowsIdentity]::GetCurrent().Name) only" })"
+Write-Host "  GeoIP     : $(if ($NoGeo) { 'disabled (-NoGeo)' } elseif ($GeoKey) { 'pro.ip-api.com over HTTPS (public remote IPs only)' } else { 'ip-api.com over plain HTTP (public remote IPs only; -GeoKey for TLS)' })"
 Write-Host "  UDP peers : $(if ($script:UdpTraceActive) { 'traced via ETW kernel events' } else { 'not resolved (-UdpTrace, elevated, to enable)' })"
 Write-Host "  Stop      : press Ctrl+C in this window" -ForegroundColor DarkGray
 Write-Host ""
@@ -864,6 +979,16 @@ try {
         $acceptFails = 0
 
         $ctx = $task.Result
+
+        if (-not $NoAuth) {
+            $sid = $null
+            try { $sid = $ctx.User.Identity.User } catch {}
+            if ($null -eq $sid -or -not $sid.Equals($script:OwnerSid)) {
+                Send-Text -Context $ctx -Text 'Forbidden: NetWatch only answers the Windows account that started it (run with -NoAuth to allow any local user)' -Status 403
+                continue
+            }
+        }
+
         $path = $ctx.Request.Url.AbsolutePath.ToLower()
 
         switch -Regex ($path) {

@@ -29,6 +29,8 @@ the `Get-NetTCPConnection` cmdlets ship with Windows.
 | `-NoBrowser` | Don't auto-open the browser |
 | `-UdpTrace` | Resolve outbound UDP destinations — **needs an elevated shell** (see below) |
 | `-HighRiskCC RU,KP` | Country codes treated as elevated risk |
+| `-GeoKey <key>` | ip-api.com Pro key: GeoIP lookups switch to `pro.ip-api.com` over HTTPS (the free endpoint is plain HTTP) |
+| `-NoAuth` | Serve any local user. By default only the Windows account that started NetWatch can open the dashboard or API (see Privacy) |
 
 ### Seeing where UDP actually goes
 
@@ -90,13 +92,13 @@ row's expanded view:
 | Signal | Effect |
 |---|---|
 | Private / loopback / link-local peer | `Local`, score 0 |
-| Listening socket (no remote peer) | `Listening`, score 0 |
+| Listening socket (no remote peer) | `Listening`, score 0 — unless it listens on a malware-associated port, then 25 |
 | Public internet peer | base 10 |
 | Anonymising proxy / VPN / Tor exit | +45 |
 | Hosting / datacenter network | +18 |
-| Reputable provider (Microsoft, Google, Cloudflare, Akamai, Apple, …) | −22 |
+| Reputable provider (Microsoft, Google, Cloudflare, Akamai, Apple, …; whole-word match on the org / ISP / AS name) | −22 |
 | Elevated-reputation region | +12 |
-| Remote port commonly abused by malware (4444, 31337, 6667, …) | +25 |
+| Service port commonly abused by malware (4444, 31337, 6667, …) — the remote port for outbound connections, the local port for inbound and listening sockets | +25 |
 
 Bands: `Low` <25, `Medium` 25–49, `High` 50–74, `Critical` 75+.
 
@@ -150,10 +152,24 @@ build=..;json=..` header if you want to check for yourself.
 ## Privacy
 
 Unless you pass `-NoGeo`, the **remote public IP addresses** your machine is
-connected to are sent to `ip-api.com` (free tier, HTTP, batched, cached per IP) to resolve
-country, network and proxy/hosting flags. Private and loopback addresses are never sent,
-and nothing else about your machine is transmitted. Run with `-NoGeo` for a fully offline
-monitor — you still get processes, ports, direction and port-based threat signals.
+connected to are sent to `ip-api.com` (free tier, batched, cached per IP) to resolve
+country, network and proxy/hosting flags. Private, loopback, link-local, CGNAT (100.64/10),
+multicast and IPv4-mapped IPv6 addresses are never sent, and nothing else about your
+machine is transmitted.
+
+**Local access is limited to your account.** The dashboard listens on `localhost`, which
+keeps other machines out, but not other users or services logged on to the same PC. So the
+listener requires Windows integrated authentication and only answers the account that
+started NetWatch; everyone else gets `403`. Edge and Chrome sign in to localhost silently.
+Firefox shows a credential prompt once per session — enter your Windows login, or start
+with `-NoAuth` if you are the only user on the machine.
+
+**The free endpoint is plain HTTP.** Anyone on the network path (your ISP, a hotel Wi-Fi
+operator) can read that list of IPs and could tamper with the geo answers, which would skew
+the threat score. The dashboard escapes everything it renders, so tampering cannot inject
+into the page. If that matters to you, pass an ip-api Pro key with `-GeoKey` and lookups
+move to `pro.ip-api.com` over HTTPS, or run with `-NoGeo` for a fully offline monitor —
+you still get processes, ports, direction and port-based threat signals.
 
 ## Files
 
